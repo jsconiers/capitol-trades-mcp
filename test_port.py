@@ -181,6 +181,14 @@ def test_aggregations():
     print("  test_aggregations: OK")
 
 
+def test_clean_symbol():
+    assert m._clean_symbol("GOOGL:US") == "GOOGL"
+    assert m._clean_symbol("AAPL") == "AAPL"
+    assert m._clean_symbol("N/A") is None
+    assert m._clean_symbol("") is None and m._clean_symbol(None) is None
+    print("  test_clean_symbol: OK")
+
+
 def test_tools_registered():
     import asyncio
     tools = asyncio.run(_tool_names())
@@ -193,6 +201,8 @@ def test_tools_registered():
         "get_sector_momentum", "get_politician_net_positions", "get_late_filings",
         "get_disclosure_gap_leaderboard", "get_congress_activity_for_tickers",
         "export_trades_csv", "get_trades_in_date_range",
+        "source_health", "get_consensus_buys", "get_member_committees",
+        "estimate_trade_performance", "get_new_trades_since",
     }
     missing = expected - tools
     assert not missing, f"missing tools: {missing}"
@@ -214,5 +224,6 @@ if __name__ == "__main__":
     test_new_aggregations()
     test_csv_export()
     test_aggregations()
+    test_clean_symbol()
     test_tools_registered()
     print("ALL TESTS PASSED")

@@ -219,6 +219,7 @@ def _normalize_trade(obj: dict, index: int) -> dict[str, Any]:
         "issuer": {
             "name": issuer.get("issuerName") or "Unknown",
             "ticker": issuer.get("issuerTicker") or "N/A",
+            "symbol": _clean_symbol(issuer.get("issuerTicker")),
             "sector": issuer.get("sector"),
             "country": (issuer.get("country") or "").upper() or None,
             "id": obj.get("_issuerId"),
@@ -559,7 +560,7 @@ def _agg_top_traded(trades: list[dict], limit: int, days: int) -> dict:
             entry["ticker"] = t["issuer"]["ticker"]
     ranked = sorted(
         (
-            {"issuer": n, "ticker": d["ticker"], "tradeCount": d["count"]}
+            {"issuer": n, "ticker": d["ticker"], "symbol": _clean_symbol(d["ticker"]), "tradeCount": d["count"]}
             for n, d in counts.items()
         ),
         key=lambda x: x["tradeCount"],
@@ -586,7 +587,7 @@ def _agg_politician_stats(trades: list[dict], politician: str, days: int) -> dic
         entry["count"] += 1
     most_traded = sorted(
         (
-            {"issuer": n, "ticker": d["ticker"], "transactionCount": d["count"]}
+            {"issuer": n, "ticker": d["ticker"], "symbol": _clean_symbol(d["ticker"]), "transactionCount": d["count"]}
             for n, d in assets.items()
         ),
         key=lambda x: x["transactionCount"],
@@ -677,7 +678,7 @@ def _agg_buy_momentum(trades: list[dict], limit: int, days: int) -> dict:
         {
             "rank": i + 1,
             "issuer": name,
-            "ticker": d["ticker"],
+            "ticker": d["ticker"], "symbol": _clean_symbol(d["ticker"]),
             "buys": d["buys"],
             "sells": d["sells"],
             "netBuys": d["buys"] - d["sells"],
@@ -733,7 +734,7 @@ def _agg_party_momentum(trades: list[dict], limit: int, days: int) -> dict:
         rep_total = d["rep"]["buys"] + d["rep"]["sells"]
         block = {
             "issuer": name,
-            "ticker": d["ticker"],
+            "ticker": d["ticker"], "symbol": _clean_symbol(d["ticker"]),
             "democrats": {
                 "buys": d["dem"]["buys"],
                 "sells": d["dem"]["sells"],
@@ -892,7 +893,7 @@ def _agg_net_positions(trades: list[dict], politician: str, days: int) -> dict:
     positions = [
         {
             "issuer": n,
-            "ticker": d["ticker"],
+            "ticker": d["ticker"], "symbol": _clean_symbol(d["ticker"]),
             "buys": d["buys"],
             "sells": d["sells"],
             "netTrades": d["buys"] - d["sells"],
@@ -1360,6 +1361,395 @@ async def get_trades_in_date_range(
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# v0.2 additions: ticker normalization, consensus detection, committee
+# lookup, performance attribution (Stooq EOD prices), trade alerting
+# (local state), and a source-health probe.
+# ---------------------------------------------------------------------------
+
+COMMITTEE_BASE = "https://raw.githubusercontent.com/unitedstates/congress-legislators/main"
+STOOQ_URL = "https://stooq.com/q/d/l/"
+_STATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".state")
+
+
+def _clean_symbol(ticker: Optional[str]) -> Optional[str]:
+    """Strip Capitol Trades exchange suffix: 'GOOGL:US' -> 'GOOGL'. None for blanks/'N/A'."""
+    if not ticker or ticker == "N/A":
+        return None
+    sym = ticker.split(":")[0].strip()
+    return sym or None
+
+
+async def _external_get(url: str, params: Optional[dict] = None) -> httpx.Response:
+    """GET an arbitrary external URL with its own client (independent of the capitoltrades base client)."""
+    async with httpx.AsyncClient(
+        timeout=REQUEST_TIMEOUT, follow_redirects=True,
+        headers={"User-Agent": "capitol-trades-mcp/1.0"},
+    ) as client:
+        resp = await client.get(url, params=params)
+        resp.raise_for_status()
+        return resp
+
+
+async def _fetch_json_cached(url: str):
+    cached = _cache_get(f"json:{url}")
+    if cached is not None:
+        return json.loads(cached)
+    resp = await _external_get(url)
+    _cache_set(f"json:{url}", resp.text)
+    return resp.json()
+
+
+async def _stooq_history(symbol: str) -> list:
+    """Daily (date, close) pairs for a US ticker via Stooq, oldest first. Empty list on failure."""
+    s = symbol.lower().split(":")[0]
+    cached = _cache_get(f"stooq:{s}")
+    if cached is not None:
+        return [tuple(x) for x in json.loads(cached)]
+    try:
+        resp = await _external_get(STOOQ_URL, params={"s": f"{s}.us", "i": "d"})
+        text = resp.text
+    except Exception as exc:  # noqa: BLE001
+        log.debug("stooq fetch failed for %s: %s", s, exc)
+        return []
+    rows = []
+    for line in text.strip().splitlines()[1:]:
+        parts = line.split(",")
+        if len(parts) >= 5:
+            try:
+                rows.append((parts[0], float(parts[4])))
+            except ValueError:
+                continue
+    if rows:
+        _cache_set(f"stooq:{s}", json.dumps(rows))
+    return rows
+
+
+def _close_on_or_after(rows: list, dstr: str) -> Optional[float]:
+    for d, c in rows:
+        if d >= dstr:
+            return c
+    return None
+
+
+_yaml_cache: dict = {}
+
+
+async def _fetch_yaml_cached(url: str):
+    """Fetch + parse a YAML document, caching the parsed object for CACHE_TTL_SECONDS."""
+    import yaml
+    now = time.monotonic()
+    hit = _yaml_cache.get(url)
+    if hit and (now - hit[1]) < CACHE_TTL_SECONDS:
+        return hit[0]
+    resp = await _external_get(url)
+    obj = yaml.safe_load(resp.text)
+    _yaml_cache[url] = (obj, now)
+    return obj
+
+
+_YAHOO_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+
+
+async def _yahoo_history(symbol: str) -> list:
+    """Daily (date, close) via Yahoo chart API (query1 then query2). Empty list on failure/rate-limit."""
+    from datetime import datetime, timezone
+    s = symbol.upper().split(":")[0]
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, follow_redirects=True,
+                                 headers={"User-Agent": _YAHOO_UA}) as client:
+        for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+            try:
+                r = await client.get(f"https://{host}/v8/finance/chart/{s}",
+                                     params={"range": "2y", "interval": "1d"})
+                if "json" not in r.headers.get("content-type", ""):
+                    continue
+                res = r.json()["chart"]["result"][0]
+                ts = res.get("timestamp") or []
+                closes = (res.get("indicators", {}).get("quote", [{}])[0] or {}).get("close") or []
+                rows = []
+                for t, cpx in zip(ts, closes):
+                    if cpx is None:
+                        continue
+                    d = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d")
+                    rows.append((d, float(cpx)))
+                if rows:
+                    return rows
+            except Exception as exc:  # noqa: BLE001
+                log.debug("yahoo %s failed for %s: %s", host, s, exc)
+                continue
+    return []
+
+
+async def _alpaca_history(symbol: str) -> list:
+    """Daily (date, close) via Alpaca market-data API when ALPACA_API_KEY/ALPACA_SECRET_KEY are set in env.
+
+    Uses the IEX feed by default (works on free/paper keys); set ALPACA_DATA_FEED=sip if you have SIP data.
+    Returns [] when keys are absent or the request fails, so the price chain falls through to Yahoo/Stooq.
+    """
+    key = os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID")
+    sec = os.environ.get("ALPACA_SECRET_KEY") or os.environ.get("APCA_API_SECRET_KEY")
+    if not key or not sec:
+        return []
+    from datetime import date, timedelta
+    s = symbol.upper().split(":")[0]
+    start = (date.today() - timedelta(days=800)).isoformat()
+    url = f"https://data.alpaca.markets/v2/stocks/{s}/bars"
+    headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": sec}
+    feed = os.environ.get("ALPACA_DATA_FEED", "iex")
+    rows = []
+    page_token = None
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT, headers=headers) as client:
+            for _ in range(6):
+                params = {"timeframe": "1Day", "start": start, "limit": 1000,
+                          "feed": feed, "adjustment": "all"}
+                if page_token:
+                    params["page_token"] = page_token
+                r = await client.get(url, params=params)
+                if r.status_code != 200:
+                    log.debug("alpaca bars %s -> %s %s", s, r.status_code, r.text[:120])
+                    break
+                j = r.json()
+                for b in (j.get("bars") or []):
+                    rows.append((b["t"][:10], float(b["c"])))
+                page_token = j.get("next_page_token")
+                if not page_token:
+                    break
+    except Exception as exc:  # noqa: BLE001
+        log.debug("alpaca history failed for %s: %s", s, exc)
+        return []
+    return rows
+
+
+async def _price_history(symbol: str) -> list:
+    """Daily (date, close) for a US ticker, trying Yahoo then Stooq. Cached briefly. [] if all fail."""
+    s = symbol.lower().split(":")[0]
+    cached = _cache_get(f"px:{s}")
+    if cached is not None:
+        return [tuple(x) for x in json.loads(cached)]
+    rows = await _alpaca_history(symbol)
+    if not rows:
+        rows = await _yahoo_history(symbol)
+    if not rows:
+        rows = await _stooq_history(symbol)
+    if rows:
+        _cache_set(f"px:{s}", json.dumps(rows))
+    return rows
+
+
+@mcp.tool()
+async def source_health() -> dict:
+    """Check that capitoltrades.com flight-JSON structure is still parseable (early warning for site redesigns)."""
+    url = f"{TRADES_URL}?txDate=30d"
+    try:
+        html = await _fetch_html(_with_page(url, 1))
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "stage": "fetch", "error": str(exc)[:200]}
+    flight_ok = bool(_PUSH_RE.search(html))
+    needle_ok = (_TRADE_NEEDLE in html) or (_TRADE_NEEDLE.replace(chr(34), chr(92) + chr(34)) in html)
+    total_pages = _extract_total_pages(html)
+    try:
+        trades = _parse_trades_page(html)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "stage": "parse", "flightChunksFound": flight_ok, "error": str(exc)[:200]}
+    sample = trades[0] if trades else None
+    ok = bool(trades) and needle_ok
+    return {
+        "ok": ok,
+        "url": url,
+        "flightChunksFound": flight_ok,
+        "tradeNeedlePresent": needle_ok,
+        "totalPagesDetected": total_pages,
+        "tradesParsedFirstPage": len(trades),
+        "sampleFields": sorted(sample.keys()) if sample else [],
+        "note": "Structure looks healthy." if ok else "No trades parsed - site structure may have changed.",
+    }
+
+
+@mcp.tool()
+async def get_consensus_buys(
+    days: Days = 30,
+    min_members: Annotated[int, Field(ge=2, le=50)] = 3,
+    limit: Annotated[int, Field(ge=1, le=100)] = 50,
+) -> dict:
+    """Tickers bought by at least min_members DIFFERENT members of Congress in the window.
+
+    A stronger signal than single-member momentum: surfaces names with broad cross-member buying.
+    """
+    trades = await _scrape_window(days)
+    agg: dict = {}
+    for t in trades:
+        if _tx_type(t) != "buy":
+            continue
+        iss = t["issuer"]
+        key = iss["name"] or "Unknown"
+        e = agg.setdefault(key, {"ticker": iss["ticker"], "symbol": iss.get("symbol"),
+                                 "members": set(), "buys": 0, "value": 0.0})
+        e["members"].add(t["politician"]["name"])
+        e["buys"] += 1
+        e["value"] += _value_of(t)
+    rows = []
+    for name, d in agg.items():
+        if len(d["members"]) >= min_members:
+            rows.append({
+                "issuer": name, "ticker": d["ticker"], "symbol": d["symbol"],
+                "distinctMembers": len(d["members"]), "buys": d["buys"],
+                "members": sorted(d["members"]), "estValue": round(d["value"], 2),
+            })
+    rows.sort(key=lambda x: (x["distinctMembers"], x["buys"]), reverse=True)
+    return {"days": days, "minMembers": min_members, "totalAssets": len(rows), "assets": rows[:limit]}
+
+
+@mcp.tool()
+async def get_member_committees(member: str) -> dict:
+    """Look up a member of Congress committee and subcommittee assignments.
+
+    Accepts a Bioguide / Capitol Trades politician id (e.g. 'P000197') or a full name. Data comes from the
+    open unitedstates/congress-legislators project (current Congress only).
+    """
+    bioguide = member.strip()
+    resolved_name = None
+    if not re.fullmatch(r"[A-Z]\d{6}", bioguide):
+        try:
+            legs = await _fetch_yaml_cached(f"{COMMITTEE_BASE}/legislators-current.yaml")
+        except Exception as exc:  # noqa: BLE001
+            return {"error": f"could not load legislator list: {exc}"}
+        q = member.strip().lower()
+        match = None
+        for leg in legs:
+            nm = leg.get("name", {})
+            full = (nm.get("official_full") or f"{nm.get('first', '')} {nm.get('last', '')}").strip().lower()
+            if q == full or q == (nm.get("last") or "").lower() or (len(q) > 3 and q in full):
+                match = leg
+                break
+        if not match:
+            return {"error": f"no current legislator matched '{member}'. Try the Bioguide id."}
+        bioguide = match["id"]["bioguide"]
+        resolved_name = match.get("name", {}).get("official_full")
+    try:
+        membership = await _fetch_yaml_cached(f"{COMMITTEE_BASE}/committee-membership-current.yaml")
+        committees = await _fetch_yaml_cached(f"{COMMITTEE_BASE}/committees-current.yaml")
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"could not load committee data: {exc}"}
+    cmt_name = {}
+    for c in committees:
+        tid = c.get("thomas_id")
+        if not tid:
+            continue
+        cmt_name[tid] = c.get("name")
+        for sc in c.get("subcommittees", []):
+            cmt_name[tid + sc.get("thomas_id", "")] = f"{c.get('name')} - {sc.get('name')}"
+    assignments = []
+    for cid, members in membership.items():
+        for m in members:
+            if m.get("bioguide") == bioguide:
+                assignments.append({
+                    "committeeId": cid,
+                    "committee": cmt_name.get(cid, cid),
+                    "rank": m.get("rank"),
+                    "title": m.get("title"),
+                })
+    assignments.sort(key=lambda x: (str(x["committee"]), x.get("rank") or 99))
+    return {"bioguide": bioguide, "name": resolved_name,
+            "committeeCount": len(assignments), "committees": assignments}
+
+
+@mcp.tool()
+async def estimate_trade_performance(
+    symbol: Optional[str] = None,
+    politician: Optional[str] = None,
+    days: Days = 180,
+    limit: Annotated[int, Field(ge=1, le=200)] = 50,
+) -> dict:
+    """Estimate hypothetical performance of disclosed trades by joining them with daily prices (Stooq, EOD).
+
+    Provide a symbol (e.g. 'NVDA') and/or a politician name. For each trade, computes the percent price change
+    from the trade-date close to the latest close. Buys read as return since purchase; sells as the move since
+    the sale (positive means the stock rose after they sold). Prices are end-of-day and exclude dividends, so
+    figures are approximate. Not investment advice.
+    """
+    if not symbol and not politician:
+        return {"error": "Provide a symbol and/or a politician."}
+    url, filters = await _resolve_trade_filters(symbol, politician, None, None, days)
+    trades = await _scrape_trades(url, limit)
+    price_cache: dict = {}
+    rows = []
+    wins = counted = 0
+    ret_sum = 0.0
+    for t in trades:
+        sym = t["issuer"].get("symbol")
+        tdate = (t["dates"].get("trade") or "")[:10]
+        if not sym or not tdate:
+            continue
+        if sym not in price_cache:
+            price_cache[sym] = await _price_history(sym)
+        hist = price_cache[sym]
+        if not hist:
+            continue
+        entry = _close_on_or_after(hist, tdate)
+        latest = hist[-1][1]
+        if not entry or not latest:
+            continue
+        pct = round((latest - entry) / entry * 100, 2)
+        counted += 1
+        ret_sum += pct
+        if pct > 0:
+            wins += 1
+        rows.append({
+            "politician": t["politician"]["name"], "symbol": sym, "type": _tx_type(t),
+            "tradeDate": tdate, "priceAtTrade": round(entry, 2), "latestPrice": round(latest, 2),
+            "pctChangeSinceTrade": pct, "estValue": _value_of(t),
+        })
+    rows.sort(key=lambda x: x["pctChangeSinceTrade"], reverse=True)
+    summary = {
+        "tradesPriced": counted,
+        "tradesSkipped": len(trades) - counted,
+        "avgPctChangeSinceTrade": round(ret_sum / counted, 2) if counted else None,
+        "winRatePct": round(wins / counted * 100, 1) if counted else None,
+    }
+    return {"filters": filters, "priceSource": "Alpaca IEX > Yahoo > Stooq (first reachable; daily close)",
+            "summary": summary, "trades": rows[:limit]}
+
+
+@mcp.tool()
+async def get_new_trades_since(
+    watch_key: str = "default",
+    symbol: Optional[str] = None,
+    politician: Optional[str] = None,
+    days: Days = 30,
+    limit: Annotated[int, Field(ge=1, le=200)] = 100,
+) -> dict:
+    """Return congressional trades that are NEW since the last check for this watch_key (a simple monitor).
+
+    State (transaction ids already seen, per watch_key) is stored in a local .state file beside the server.
+    Optional symbol/politician scope the watch. The first call for a new watch_key seeds the baseline and
+    reports everything currently in the window as new.
+    """
+    url, filters = await _resolve_trade_filters(symbol, politician, None, None, days)
+    trades = await _scrape_trades(url, limit)
+    path = os.path.join(_STATE_DIR, "seen_trades.json")
+    try:
+        os.makedirs(_STATE_DIR, exist_ok=True)
+        state = json.loads(open(path).read()) if os.path.exists(path) else {}
+    except Exception:  # noqa: BLE001
+        state = {}
+    seen = set(state.get(watch_key, []))
+    new_trades = [t for t in trades if t.get("txId") not in seen]
+    current_ids = {t.get("txId") for t in trades if t.get("txId") is not None}
+    merged = list(seen | current_ids)
+    state[watch_key] = merged[-5000:]
+    try:
+        with open(path, "w") as fh:
+            fh.write(json.dumps(state))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("could not persist watch state: %s", exc)
+    return {
+        "watchKey": watch_key, "filters": filters, "firstRun": not seen,
+        "newCount": len(new_trades), "newTrades": new_trades,
+    }
 
 
 def main() -> None:

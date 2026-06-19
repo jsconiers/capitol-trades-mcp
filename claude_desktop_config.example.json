@@ -3,7 +3,11 @@
     "capitol-trades": {
       "command": "/absolute/path/to/capitol-trades-mcp/.venv/bin/python",
       "args": ["/absolute/path/to/capitol-trades-mcp/capital_trades_mcp.py"],
-      "env": {}
+      "env": {
+        "ALPACA_API_KEY": "optional - enables estimate_trade_performance (Alpaca IEX prices)",
+        "ALPACA_SECRET_KEY": "optional - paired with ALPACA_API_KEY",
+        "ALPACA_DATA_FEED": "iex"
+      }
     }
   }
 }
