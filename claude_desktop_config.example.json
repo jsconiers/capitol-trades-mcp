@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "capitol-trades": {
+      "command": "/absolute/path/to/capitol-trades-mcp/.venv/bin/python",
+      "args": ["/absolute/path/to/capitol-trades-mcp/capital_trades_mcp.py"],
+      "env": {}
+    }
+  }
+}
